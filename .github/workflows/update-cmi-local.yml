@@ -1,0 +1,78 @@
+name: Update CMI data (จากเครื่องในไทย)
+
+# เว็บ cmi.moph.go.th ไม่รับการเชื่อมต่อจากเซิร์ฟเวอร์ GitHub (ต่างประเทศ)
+# เครื่องในโรงพยาบาล (Task Scheduler: cmi-updater/update.ps1) จึงดึง HTML ดิบ
+# อัปโหลดเป็นไฟล์แนบของ release "cmi-raw" แล้วส่ง repository_dispatch มาให้ workflow นี้
+# แปลงเป็น data-<ปีงบ>.json (commit เฉพาะเมื่อตัวเลขเปลี่ยน)
+
+on:
+  repository_dispatch:
+    types: [cmi-raw]
+  workflow_dispatch:
+    inputs:
+      fy:
+        description: "ปีงบประมาณ พ.ศ. (เว้นว่าง = ปีงบปัจจุบัน)"
+        required: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: update-cmi
+  cancel-in-progress: false
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - run: pip install beautifulsoup4 lxml requests
+
+      - name: Download + build data-<ปีงบ>.json
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FY_IN: ${{ github.event.client_payload.fy || github.event.inputs.fy }}
+        run: |
+          CUR=$(( $(TZ=Asia/Bangkok date +%Y) + 543 + ( $(TZ=Asia/Bangkok date +%-m) >= 10 ? 1 : 0 ) ))
+          FY=${FY_IN:-$CUR}
+          echo "CUR=$CUR" >> $GITHUB_ENV
+          if [ "$FY" -ge "$CUR" ]; then MIN=1; else MIN=95; fi
+          gh release download cmi-raw -p "cmi_raw_html_$FY.json.gz" -D /tmp/dl --clobber
+          python scripts/html_to_raw.py "/tmp/dl/cmi_raw_html_$FY.json.gz" "/tmp/cmi/cmi_raw_$FY.json" --min-ok "$MIN"
+          RUN=$(python -c "import json;print(json.load(open('/tmp/cmi/cmi_raw_$FY.json'))['fetched_at'])")
+          OUT="data-$FY.json"
+          BASE=$(ls data-*.json 2>/dev/null | grep -v "^$OUT$" | sort -r | head -1 || true)
+          BASE=${BASE:-data.json}
+          python scripts/build_data.py "/tmp/cmi/cmi_raw_$FY.json" "$OUT" --base "$BASE" --run "$RUN"
+
+      - name: Update years.json + เวลาตรวจล่าสุดใน meta.json
+        run: |
+          python - "$CUR" <<'PY'
+          import glob, json, re, sys
+          from datetime import datetime, timezone, timedelta
+          cur = int(sys.argv[1])
+          ys = {cur} | {int(m.group(1)) for f in glob.glob('data-*.json') if (m := re.fullmatch(r'data-(\d{4})\.json', f))}
+          json.dump({'years': sorted(ys, reverse=True), 'default': cur}, open('years.json', 'w'))
+          m = json.load(open('meta.json', encoding='utf-8'))
+          m['checked'] = datetime.now(timezone(timedelta(hours=7))).isoformat(timespec='seconds')
+          json.dump(m, open('meta.json', 'w', encoding='utf-8'), ensure_ascii=False, indent=1)
+          PY
+
+      - name: Commit if changed
+        run: |
+          git config user.name  "cmi-bot"
+          git config user.email "cmi-bot@users.noreply.github.com"
+          git add years.json meta.json $(ls data-*.json 2>/dev/null || true)
+          if git diff --cached --quiet; then
+            echo "ข้อมูลไม่เปลี่ยน"
+          else
+            git commit -m "update CMI data $(TZ=Asia/Bangkok date +%F) (local fetch)"
+            git pull --rebase
+            git push
+          fi
